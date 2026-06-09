@@ -18,14 +18,19 @@ See [`docs/spec.md`](docs/spec.md) for the full design.
 
 | Name | Kind | Caller | Purpose |
 |---|---|---|---|
-| `generate_express(emotion_id?, motion_id?, emotion_text?)` | tool | Hermes agent | Fire a face/body/voice switch. Arguments are the stream payload YUI consumes; the return is a validation ack. Unknown `emotion_id`/`motion_id` are dropped with a warning, `ok` stays `true`. `emotion_text` is free text (unvalidated). |
-| `get_ids()` | tool (read-only) | Hermes agent | Returns `{emotion_ids, motion_ids, version}`. |
+| `generate_express(emotion_id?, motion_id?, emotion_text?)` | tool | Hermes agent | Fire a face/body/voice switch. Arguments are the stream payload YUI consumes; the return is a validation ack. Unknown `emotion_id`/`motion_id` are dropped with a warning, `ok` stays `true`. `emotion_text` is governed by the live mode: `free` = pass-through, `enum` = unknown tokens dropped with a warning that carries the usable table. |
+| `get_ids()` | tool (read-only) | Hermes agent | Returns `{emotion_ids, motion_ids, emotion_text_mode, emotion_text_map, version}`. |
 | `update_emotion_ids(ids)` | tool | YUI | Replace renderable emotion ids, bump `version`, notify subscribers. |
 | `update_motion_ids(ids)` | tool | YUI | Replace renderable motion ids, bump `version`, notify subscribers. |
+| `update_emotion_text(mode, table)` | tool | YUI | Set the `emotion_text` gate: `free` (pass-through, `table=null`) or `enum` (only the emoji→meaning `table`'s keys allowed). Bumps `version`, notifies subscribers. |
 | `expression://vocabulary` | resource | YUI, Hermes | Same snapshot as `get_ids`, push-updated on change. |
 
-State is **in-memory**, seeded with the spec default enums on boot. After a broker restart,
-YUI re-publishes its vocabulary via `update_*_ids`.
+In `enum` mode `emotion_text` accepts one or more table emoji combined (e.g. `"👂🥺"`);
+the broker keeps the known tokens and drops the rest. The default emoji table lives in
+`state.DEFAULT_EMOTION_TEXT_MAP` for YUI/tests to reuse.
+
+State is **in-memory**, seeded with the spec default enums on boot (`emotion_text_mode`
+starts `free`). After a broker restart, YUI re-publishes its vocabulary via `update_*`.
 
 ## Run
 

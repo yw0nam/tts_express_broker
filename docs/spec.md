@@ -48,13 +48,15 @@ emotion/motion **어휘(vocabulary)의 단일 진실원천(SOT)** 이자, agent�
   "emotion_ids": ["neutral","happy","angry","sad","relaxed",
                   "surprised","thinking","curious","sleepy","embarrassed"],
   "motion_ids":  ["idle","happy","laughing","shy_point"],
+  "emotion_text_mode": "free",   // "free" | "enum" (부팅 기본 free)
+  "emotion_text_map":  {},        // enum 모드일 때 emoji -> 의미 (예: {"👂":"whisper", ...})
   "version":     3   // 갱신마다 증가 (변경 감지/디버그용)
 }
 ```
 
 - **emotion_ids** = VRM blendshape(얼굴) id. contract.md §1 enum 10종이 기본값. **TTS엔 안 쓰임.**
 - **motion_ids** = VRMA(몸) registry key. contract.md §2의 model-selectable 4종. (`drag`는 client 내부 reactive 모션 — model이 고르지 않으므로 제외.)
-- **TTS 태그(emotion_text)는 어휘에 두지 않는다.** FishSpeech S2 pro가 자유 텍스트(`[shocked]`, `[whisper in small voice]`, 조합 가능)를 허용하므로 hard enum이 아니다. broker가 *advisory 힌트 목록*을 노출할 수는 있으나(아래 §3.4 optional) 검증/강제는 안 한다.
+- **TTS 태그(emotion_text)는 mode-configurable 어휘다.** 기본은 `free`(자유 텍스트 통과 — FishSpeech S2 pro가 `[shocked]`, `[whisper in small voice]` 등 자유 텍스트·조합을 허용). YUI가 `update_emotion_text(mode="enum", table)`로 emoji→의미 테이블을 publish하면 broker가 게이트로 전환 — 등록 emoji만 통과시키고 나머지는 drop+warning(아래 §3.4). 어휘 owner는 여전히 YUI이고, 부팅·broker down 시엔 `free`라 firing이 막히지 않는다(degrade 원칙).
 
 ## 3. MCP Surface
 
@@ -118,7 +120,19 @@ async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
 ```
 
 - YUI가 부팅 시 + **VRM 모델 핫스왑 시** 자기가 렌더 가능한 집합을 선언. broker는 이걸 SOT로 저장하고 resource 구독자에게 통지.
-- (optional) `update_tts_tags(tags)` — emotion_text advisory 힌트 목록을 두고 싶을 때만. **검증용 아님, 모델 힌트용.**
+
+```python
+@mcp.tool()
+async def update_emotion_text(mode: str, table: dict[str, str] | None, ctx: Context) -> dict:
+    # mode="free": emotion_text 무검증 통과 (table 무시)
+    # mode="enum": table(emoji->의미)의 key만 허용, version += 1
+    await ctx.session.send_resource_updated(AnyUrl("expression://vocabulary"))
+    return { "ok": true, "version": state.version }
+```
+
+- `update_emotion_text` — emotion_text 게이트를 YUI가 publish. `free`면 자유 텍스트(현행), `enum`이면 제출한 emoji→의미 dict의 key만 허용.
+- **enum 검증도 firing을 막지 않는다.** `generate_express`가 emotion_text를 등록 emoji 단위로 토큰화(결합 이모지·ZWJ 시퀀스는 key 기준 greedy 매칭) → 등록 토큰만 남기고 미등록은 drop + warning, `ok:true` 유지. 미등록 발생 시 반환값에 사용 가능한 테이블(`emotion_text_table`)을 실어 agent에게 알린다.
+- `table`의 value(의미 문자열)는 **agent용 advisory 힌트**일 뿐 — 검증은 key(emoji)만 본다. 통과 페이로드는 emoji 그대로(의미로 치환하지 않음).
 
 ## 4. 필드 정의 (3채널 분리 — 의도된 분리)
 
@@ -126,7 +140,7 @@ async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
 |---|---|---|---|---|
 | `emotion_id` | **얼굴** (VRM blendshape) | 표정 | enum (10종) | broker hard 검증, 미등록 drop |
 | `motion_id` | **몸** (VRMA gesture) | 모션 | registry key (4종) | broker hard 검증, 미등록 drop |
-| `emotion_text` | **목소리** (TTS 제어) | TTS prefix | **자유 텍스트** (FishSpeech 태그) | 검증 없음, model이 직접 생성 |
+| `emotion_text` | **목소리** (TTS 제어) | TTS prefix | mode별: free=자유 텍스트 / enum=등록 emoji | free: 무검증 / enum: 미등록 토큰 drop+warning (firing 안 막음) |
 | 발화 텍스트 | 자막/TTS 본문 | **별도 텍스트 스트림** | `output_text.delta` | **`generate_express`에 없음** (D-SPEECH) |
 
 - emotion_id(얼굴)와 emotion_text(목소리)는 **독립**이다 — `happy` 표정 + `[whisper in small voice]` 목소리 동시 가능.

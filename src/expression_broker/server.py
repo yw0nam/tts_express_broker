@@ -8,6 +8,8 @@ Four tools + one resource:
 - ``get_ids`` — read the live emotion/motion vocabulary.
 - ``update_emotion_ids`` / ``update_motion_ids`` — YUI publishes the vocabulary it can
   currently render; mutating either notifies resource subscribers.
+- ``update_emotion_text`` — YUI publishes the emotion_text gate: ``free`` (pass-through)
+  or ``enum`` (only the submitted emoji→meaning table's keys are allowed).
 - ``expression://vocabulary`` — resource carrying the same snapshot, push-updated on change.
 
 Instantiated in FastMCP's default *stateful* streamable-http mode: resource subscriptions
@@ -38,6 +40,55 @@ def _validate_ids(ids: object) -> str | None:
     return None
 
 
+def _validate_emotion_text_input(mode: object, table: object) -> str | None:
+    """Return an error string if the ``update_emotion_text`` input is malformed.
+
+    ``mode`` must be ``"free"`` or ``"enum"``. In ``enum`` mode ``table`` must be a
+    non-empty dict whose keys and values are all non-empty strings. In ``free`` mode
+    ``table`` is ignored.
+    """
+    if mode not in ("free", "enum"):
+        return "mode must be 'free' or 'enum'"
+    if mode == "enum":
+        if not isinstance(table, dict) or not table:
+            return "table must be a non-empty dict (emoji -> meaning) in enum mode"
+        for key, value in table.items():
+            if not isinstance(key, str) or not key.strip():
+                return "table keys must be non-empty strings"
+            if not isinstance(value, str) or not value.strip():
+                return "table values must be non-empty strings"
+    return None
+
+
+def _tokenize_emotion_text(text: str, table: dict[str, str]) -> tuple[list[str], str]:
+    """Split ``text`` into known table tokens vs unknown leftover.
+
+    Greedily matches the longest table key at each position (so multi-codepoint emoji
+    like ``😮‍💨`` / ``⏸️`` are matched as single tokens), skipping whitespace. Anything
+    that matches no key is accumulated, character by character, into the leftover string.
+
+    Returns ``(known_tokens, unknown_leftover)`` — ``known_tokens`` preserves input order.
+    """
+    keys = sorted(table, key=len, reverse=True)
+    known: list[str] = []
+    unknown: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        for key in keys:
+            if key and text.startswith(key, i):
+                known.append(key)
+                i += len(key)
+                break
+        else:
+            unknown.append(text[i])
+            i += 1
+    return known, "".join(unknown)
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Fire an expression",
@@ -59,16 +110,21 @@ def generate_express(
 
     The broker acts as a validation gate: emotion_id/motion_id are checked against the
     live vocabulary and dropped (with a warning) if unknown, but the call never fails —
-    `ok` stays true so speech is never blocked. emotion_text is free-form TTS control
-    text and is passed through unvalidated.
+    `ok` stays true so speech is never blocked. emotion_text is governed by the live
+    emotion_text mode: in `free` mode it passes through unvalidated; in `enum` mode only
+    tokens in the published table survive (unknown tokens are dropped with a warning that
+    carries the usable table).
 
     Args:
         emotion_id: VRM blendshape (face) id. Omit to hold the previous expression.
         motion_id: VRMA (body) registry key. Omit to let the client derive from emotion.
-        emotion_text: Free-text TTS control tag(s), e.g. "[whisper in small voice]".
+        emotion_text: TTS control tag(s). In `free` mode any text, e.g.
+            "[whisper in small voice]"; in `enum` mode emoji from the live table,
+            optionally combined, e.g. "👂🥺".
 
     Returns:
         {"ok": true, "applied": {emotion_id, motion_id, emotion_text}, "warnings": [...]}
+        plus "emotion_text_table" when enum-mode tokens were dropped.
     """
     warnings: list[str] = []
 
@@ -82,15 +138,29 @@ def generate_express(
         warnings.append(f"motion_id '{motion_id}' not in live vocabulary (dropped)")
         applied_motion = None
 
-    return {
+    applied_text = emotion_text
+    dropped_table: dict[str, str] | None = None
+    if emotion_text is not None and STATE.emotion_text_mode == "enum":
+        known, unknown = _tokenize_emotion_text(emotion_text, STATE.emotion_text_map)
+        applied_text = "".join(known) or None
+        if unknown:
+            warnings.append(
+                f"emotion_text contains tokens not in live table (dropped): {unknown!r}"
+            )
+            dropped_table = dict(STATE.emotion_text_map)
+
+    result = {
         "ok": True,
         "applied": {
             "emotion_id": applied_emotion,
             "motion_id": applied_motion,
-            "emotion_text": emotion_text,  # free text, never validated
+            "emotion_text": applied_text,
         },
         "warnings": warnings,
     }
+    if dropped_table is not None:
+        result["emotion_text_table"] = dropped_table
+    return result
 
 
 @mcp.tool(
@@ -171,5 +241,41 @@ async def update_motion_ids(ids: list[str], ctx: Context) -> dict:
         return {"ok": False, "error": err}
 
     version = STATE.set_motion_ids(ids)
+    await ctx.session.send_resource_updated(AnyUrl(VOCABULARY_URI))
+    return {"ok": True, "version": version}
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Publish emotion_text mode/table",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
+async def update_emotion_text(
+    mode: str, table: dict[str, str] | None, ctx: Context
+) -> dict:
+    """Publish the emotion_text gate the broker enforces on generate_express.
+
+    Called by YUI to switch how emotion_text is validated. Bumps the version and
+    notifies resource subscribers on success.
+
+    Args:
+        mode: "free" — pass emotion_text through unvalidated; "enum" — only keys of
+            `table` are allowed (unknown tokens dropped with a warning, never blocks speech).
+        table: In enum mode, a non-empty dict mapping emoji token -> meaning (the meaning
+            is an advisory hint surfaced to the agent; only keys are validated against).
+            Ignored in free mode (pass null).
+
+    Returns:
+        {"ok": true, "version": int} on success, or {"ok": false, "error": str}.
+    """
+    err = _validate_emotion_text_input(mode, table)
+    if err is not None:
+        return {"ok": False, "error": err}
+
+    version = STATE.set_emotion_text(mode, table)
     await ctx.session.send_resource_updated(AnyUrl(VOCABULARY_URI))
     return {"ok": True, "version": version}
