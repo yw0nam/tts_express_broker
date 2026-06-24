@@ -1,27 +1,26 @@
 """MCP surface for the Expression Broker (spec §3).
 
-Four tools + one resource:
+Five tools + one resource:
 
 - ``generate_express`` — firing/validation gate, called by the Hermes agent. Its
   *arguments* are the transport payload YUI consumes from the ``/v1/responses`` stream;
   the return value is only a lightweight ack for the agent loop.
 - ``get_ids`` — read the live emotion/motion vocabulary.
 - ``update_emotion_ids`` / ``update_motion_ids`` — YUI publishes the vocabulary it can
-  currently render; mutating either notifies resource subscribers.
+  currently render.
 - ``update_emotion_text`` — YUI publishes the emotion_text gate: ``free`` (pass-through)
   or ``enum`` (only the submitted emoji→meaning table's keys are allowed).
-- ``expression://vocabulary`` — resource carrying the same snapshot, push-updated on change.
-
-Instantiated in FastMCP's default *stateful* streamable-http mode: resource subscriptions
-(``send_resource_updated``) require a persistent session, so stateless/json mode is not used.
+- ``expression://vocabulary`` — resource carrying the same snapshot as ``get_ids`` (pull read).
 """
 
 from __future__ import annotations
 
 import json
 
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.types import AnyUrl, ToolAnnotations
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+from core.mcp_validators import NullableStr
 
 from .state import STATE
 
@@ -98,9 +97,9 @@ def _tokenize_emotion_text(text: str, table: dict[str, str]) -> tuple[list[str],
     )
 )
 def generate_express(
-    emotion_id: str | None = None,
-    motion_id: str | None = None,
-    emotion_text: str | None = None,
+    emotion_id: NullableStr = None,
+    motion_id: NullableStr = None,
+    emotion_text: NullableStr = None,
 ) -> dict:
     """Fire a per-turn expression switch (face / body / voice).
 
@@ -174,14 +173,15 @@ def get_ids() -> dict:
     """Return the emotion/motion ids the client can currently render.
 
     Returns:
-        {"emotion_ids": [...], "motion_ids": [...], "version": int}
+        {"emotion_ids": [...], "motion_ids": [...], "emotion_text_mode": "free"|"enum",
+         "emotion_text_map": {emoji: meaning}, "version": int}
     """
     return STATE.snapshot()
 
 
 @mcp.resource(VOCABULARY_URI)
 def vocabulary() -> str:
-    """The live emotion/motion vocabulary as a JSON string (push-updated on change)."""
+    """The live emotion/motion vocabulary as a JSON string (pull read; mirrors get_ids)."""
     return json.dumps(STATE.snapshot())
 
 
@@ -194,11 +194,11 @@ def vocabulary() -> str:
         openWorldHint=False,
     )
 )
-async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
+def update_emotion_ids(ids: list[str]) -> dict:
     """Publish the emotion (face) ids the client can currently render.
 
     Called by YUI at boot and on VRM model hot-swap. Replaces the live emotion
-    vocabulary, bumps the version, and notifies resource subscribers.
+    vocabulary and bumps the version.
 
     Args:
         ids: Non-empty list of emotion ids the renderer supports.
@@ -211,7 +211,6 @@ async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
         return {"ok": False, "error": err}
 
     version = STATE.set_emotion_ids(ids)
-    await ctx.session.send_resource_updated(AnyUrl(VOCABULARY_URI))
     return {"ok": True, "version": version}
 
 
@@ -224,11 +223,11 @@ async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
         openWorldHint=False,
     )
 )
-async def update_motion_ids(ids: list[str], ctx: Context) -> dict:
+def update_motion_ids(ids: list[str]) -> dict:
     """Publish the motion (body) ids the client can currently render.
 
     Called by YUI at boot and on VRM model hot-swap. Replaces the live motion
-    vocabulary, bumps the version, and notifies resource subscribers.
+    vocabulary and bumps the version.
 
     Args:
         ids: Non-empty list of motion registry keys the renderer supports.
@@ -241,7 +240,6 @@ async def update_motion_ids(ids: list[str], ctx: Context) -> dict:
         return {"ok": False, "error": err}
 
     version = STATE.set_motion_ids(ids)
-    await ctx.session.send_resource_updated(AnyUrl(VOCABULARY_URI))
     return {"ok": True, "version": version}
 
 
@@ -254,13 +252,10 @@ async def update_motion_ids(ids: list[str], ctx: Context) -> dict:
         openWorldHint=False,
     )
 )
-async def update_emotion_text(
-    mode: str, table: dict[str, str] | None, ctx: Context
-) -> dict:
+def update_emotion_text(mode: str, table: dict[str, str] | None) -> dict:
     """Publish the emotion_text gate the broker enforces on generate_express.
 
-    Called by YUI to switch how emotion_text is validated. Bumps the version and
-    notifies resource subscribers on success.
+    Called by YUI to switch how emotion_text is validated. Bumps the version on success.
 
     Args:
         mode: "free" — pass emotion_text through unvalidated; "enum" — only keys of
@@ -277,5 +272,4 @@ async def update_emotion_text(
         return {"ok": False, "error": err}
 
     version = STATE.set_emotion_text(mode, table)
-    await ctx.session.send_resource_updated(AnyUrl(VOCABULARY_URI))
     return {"ok": True, "version": version}

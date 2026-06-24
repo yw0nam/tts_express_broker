@@ -5,15 +5,14 @@
 으로 강제 변환하는 BeforeValidator를 제공합니다.
 
 Usage:
-    from core.mcp_validators import NullableBool, NullableStr
+    from core.mcp_validators import NullableStr
 
-    def tool(ctx: Context, is_read: NullableBool = None, ...): ...
+    def generate_express(emotion_id: NullableStr = None, ...): ...
 """
 
 from typing import Annotated, Any
 
 from pydantic import BeforeValidator
-
 
 _NONE_STRINGS = {"none", "null", ""}
 
@@ -25,10 +24,4 @@ def _coerce_none_string(v: Any) -> Any:
     return v
 
 
-NullableBool = Annotated[bool | None, BeforeValidator(_coerce_none_string)]
 NullableStr = Annotated[str | None, BeforeValidator(_coerce_none_string)]
-NullableInt = Annotated[int | None, BeforeValidator(_coerce_none_string)]
-NullableList = Annotated[list[Any] | None, BeforeValidator(_coerce_none_string)]
-NullableAttendees = Annotated[
-    list[dict[str, Any]] | str | None, BeforeValidator(_coerce_none_string)
-]

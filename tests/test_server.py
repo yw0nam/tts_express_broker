@@ -17,21 +17,6 @@ from expression_broker.state import (
 )
 
 
-class FakeSession:
-    """Records resource-updated notifications instead of sending them over the wire."""
-
-    def __init__(self) -> None:
-        self.updated: list[str] = []
-
-    async def send_resource_updated(self, uri) -> None:
-        self.updated.append(str(uri))
-
-
-class FakeContext:
-    def __init__(self) -> None:
-        self.session = FakeSession()
-
-
 @pytest.fixture(autouse=True)
 def reset_state():
     """Reset the module-level vocabulary to defaults before each test."""
@@ -113,58 +98,48 @@ def test_get_ids_returns_defaults():
 
 # --- update_emotion_ids / update_motion_ids ------------------------------------
 
-async def test_update_emotion_ids_replaces_and_bumps_version():
-    ctx = FakeContext()
-    result = await server.update_emotion_ids(["neutral", "happy"], ctx)
+def test_update_emotion_ids_replaces_and_bumps_version():
+    result = server.update_emotion_ids(["neutral", "happy"])
     assert result == {"ok": True, "version": 1}
     assert server.get_ids()["emotion_ids"] == ["neutral", "happy"]
-    assert ctx.session.updated == [server.VOCABULARY_URI]
 
 
-async def test_update_motion_ids_replaces_and_bumps_version():
-    ctx = FakeContext()
-    result = await server.update_motion_ids(["idle"], ctx)
+def test_update_motion_ids_replaces_and_bumps_version():
+    result = server.update_motion_ids(["idle"])
     assert result == {"ok": True, "version": 1}
     assert server.get_ids()["motion_ids"] == ["idle"]
-    assert ctx.session.updated == [server.VOCABULARY_URI]
 
 
-async def test_successive_updates_increment_version():
-    ctx = FakeContext()
-    await server.update_emotion_ids(["happy"], ctx)
-    await server.update_motion_ids(["idle"], ctx)
+def test_successive_updates_increment_version():
+    server.update_emotion_ids(["happy"])
+    server.update_motion_ids(["idle"])
     assert server.get_ids()["version"] == 2
 
 
 @pytest.mark.parametrize("bad", [[], "happy", [""], ["ok", 3], None])
-async def test_update_emotion_ids_rejects_invalid_input(bad):
-    ctx = FakeContext()
-    result = await server.update_emotion_ids(bad, ctx)
+def test_update_emotion_ids_rejects_invalid_input(bad):
+    result = server.update_emotion_ids(bad)
     assert result["ok"] is False
     assert "error" in result
-    # state unchanged: still defaults, version still 0, no notification sent
+    # state unchanged: still defaults, version still 0
     assert server.get_ids()["emotion_ids"] == DEFAULT_EMOTION_IDS
     assert server.get_ids()["version"] == 0
-    assert ctx.session.updated == []
 
 
 # --- update_emotion_text -------------------------------------------------------
 
-async def test_update_emotion_text_enum_replaces_and_notifies():
-    ctx = FakeContext()
+def test_update_emotion_text_enum_replaces():
     table = {"👂": "whisper", "😆": "joyfully"}
-    result = await server.update_emotion_text("enum", table, ctx)
+    result = server.update_emotion_text("enum", table)
     assert result == {"ok": True, "version": 1}
     snap = server.get_ids()
     assert snap["emotion_text_mode"] == "enum"
     assert snap["emotion_text_map"] == table
-    assert ctx.session.updated == [server.VOCABULARY_URI]
 
 
-async def test_update_emotion_text_free_clears_table():
-    ctx = FakeContext()
-    await server.update_emotion_text("enum", {"👂": "whisper"}, ctx)
-    result = await server.update_emotion_text("free", None, ctx)
+def test_update_emotion_text_free_clears_table():
+    server.update_emotion_text("enum", {"👂": "whisper"})
+    result = server.update_emotion_text("free", None)
     assert result == {"ok": True, "version": 2}
     snap = server.get_ids()
     assert snap["emotion_text_mode"] == "free"
@@ -183,17 +158,15 @@ async def test_update_emotion_text_free_clears_table():
         ("strict", {"👂": "whisper"}),  # bad mode
     ],
 )
-async def test_update_emotion_text_rejects_invalid_input(mode, table):
-    ctx = FakeContext()
-    result = await server.update_emotion_text(mode, table, ctx)
+def test_update_emotion_text_rejects_invalid_input(mode, table):
+    result = server.update_emotion_text(mode, table)
     assert result["ok"] is False
     assert "error" in result
-    # state unchanged: still free/empty, version still 0, no notification sent
+    # state unchanged: still free/empty, version still 0
     snap = server.get_ids()
     assert snap["emotion_text_mode"] == "free"
     assert snap["emotion_text_map"] == {}
     assert snap["version"] == 0
-    assert ctx.session.updated == []
 
 
 # --- generate_express in enum mode ---------------------------------------------
@@ -252,3 +225,16 @@ def test_enum_mode_omitted_emotion_text_no_warning():
     assert result["applied"]["emotion_text"] is None
     assert result["warnings"] == []
     assert "emotion_text_table" not in result
+
+
+# --- NullableStr coercion (applied to generate_express params) -----------------
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [("null", None), ("None", None), ("NULL", None), ("", None), ("  ", None),
+     ("happy", "happy"), (None, None)],
+)
+def test_coerce_none_string(raw, expected):
+    from core.mcp_validators import _coerce_none_string
+
+    assert _coerce_none_string(raw) == expected

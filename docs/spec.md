@@ -1,6 +1,5 @@
 # Expression Broker (MCP) — 설계 스펙
 
-> **상태:** v0 설계 확정 — 구현 시작 가능. E2E(실제 Hermes 스트림)는 [#1](https://github.com/yw0nam/YUI/issues/1)에서 검증.
 > **레포:** **독립 레포** — YUI에도 Hermes에도 속하지 않는 별도 서비스. 둘 다 이 broker의 MCP client로 붙는다.
 
 ## 0. 한 줄 요약
@@ -13,16 +12,16 @@ emotion/motion **어휘(vocabulary)의 단일 진실원천(SOT)** 이자, agent�
 ┌──────────────┐    update_*_ids (write)     ┌─────────────────────┐
 │     YUI      │ ──────────────────────────▶ │  Expression Broker  │
 │ (MCP client) │                              │   (MCP server)      │
-│  = writer    │ ◀── resource subscribe ──────│  = vocabulary SOT   │
-│  = renderer  │   (expression://vocabulary)  │  + validation gate  │
+│  = writer    │ ◀──── get_ids (pull) ────────│  = vocabulary SOT   │
+│  = renderer  │  (or expression:// resource) │  + validation gate  │
 └──────┬───────┘                              └──────────▲──────────┘
        │ reads function_call arguments                   │ get_ids (read)
        │ from /v1/responses stream                       │ generate_express (call)
        │                                                 │
        │           ┌──────────────────────┐             │
        └───────────│    Hermes Agent      │─────────────┘
-   (same wire as   │ (MCP client = brain) │
-    old express)   │ = judgment           │
+                   │ (MCP client = brain) │
+                   │ = judgment           │
                    └──────────────────────┘
 ```
 
@@ -36,9 +35,9 @@ emotion/motion **어휘(vocabulary)의 단일 진실원천(SOT)** 이자, agent�
 > | tool | `get_ids` / `update_*_ids` / resource | `generate_express` |
 > | 변화 빈도 | 느림 (VRM 핫스왑 시) | 매 턴/매 문장 |
 > | 순서 의존 | 없음 | **있음** (어느 문장에서 happy인지) |
-> | YUI 수신 채널 | broker resource (pull/subscribe) | **응답 스트림 function_call arguments** |
+> | 어휘 수신 채널 | broker `get_ids` / resource (pull) | **응답 스트림 function_call arguments** |
 >
-> firing payload를 broker 반환값으로 YUI에 보내지 **않는다** — 문장 경계 sync(D-TTS-PIPELINE)가 깨진다. firing은 무조건 스트림으로.
+> firing payload는 broker 반환값이 아니라 응답 스트림 function_call arguments로 YUI에 간다. broker 반환값은 검증 ack일 뿐이다.
 
 ## 2. 데이터 모델 (broker가 들고 있는 상태)
 
@@ -60,7 +59,7 @@ emotion/motion **어휘(vocabulary)의 단일 진실원천(SOT)** 이자, agent�
 
 ## 3. MCP Surface
 
-> SDK: [`modelcontextprotocol/python-sdk`](https://github.com/modelcontextprotocol/python-sdk) `FastMCP` 기준 (구현 언어는 §6 결정사항). transport는 Hermes/YUI의 MCP client 연결 방식에 맞춰 `streamable-http` 권장(stdio는 같은 프로세스 트리 전제라 3-프로세스 분리와 안 맞음).
+> SDK: [`modelcontextprotocol/python-sdk`](https://github.com/modelcontextprotocol/python-sdk) `FastMCP`. transport: `streamable-http`.
 
 ### 3.1 `generate_express` — firing tool (caller: Hermes agent) ★
 
@@ -70,7 +69,7 @@ agent가 발화 중 표정/모션/목소리를 전환하려고 호출하는 tool
 @mcp.tool()
 def generate_express(
     emotion_id: str | None = None,   # §2 emotion_ids 중 하나. 생략 → 직전 표정 유지(hold)
-    motion_id:  str | None = None,   # §2 motion_ids 중 하나. 생략 → client가 emotion에서 파생(D-MOTION-FROM-EMOTION)
+    motion_id:  str | None = None,   # §2 motion_ids 중 하나. 생략 → client가 emotion에서 파생
     emotion_text: str | None = None, # TTS 제어 태그(자유 텍스트). 생략 → prefix 없이 plain
 ) -> dict:
     ...
@@ -95,38 +94,35 @@ def get_ids() -> dict:
 ```
 
 - agent가 `generate_express` 인자를 고르기 전에 유효 어휘를 확인. 
-- **레이턴시 주의:** 매 턴 호출하면 agent loop에 round-trip이 붙는다. 권장 = 세션 시작/변경 알림 시 1회 호출해 system prompt나 tool 스키마 enum에 주입, 이후는 §3.3 resource subscription으로 변경만 push. (`get_ids` tool 자체는 fallback/명시 조회용으로 유지.)
+- **레이턴시 주의:** 매 턴 호출하면 agent loop에 round-trip이 붙는다. 세션 시작 시 1회 호출해 system prompt나 tool 스키마 enum에 주입하고, 어휘가 바뀔 때(VRM 핫스왑)만 재조회한다.
 
-### 3.3 `expression://vocabulary` — 어휘 resource (subscriber: YUI, Hermes)
+### 3.3 `expression://vocabulary` — 어휘 resource (pull read: Hermes/YUI)
 
 ```python
 @mcp.resource("expression://vocabulary")
 def vocabulary() -> str:
-    return json.dumps({ "emotion_ids": [...], "motion_ids": [...], "version": 3 })
+    return json.dumps({ "emotion_ids": [...], "motion_ids": [...],
+                        "emotion_text_mode": "free", "emotion_text_map": {}, "version": 3 })
 ```
 
-- 어휘 변경 push 채널. `update_*`가 상태를 바꾸면 broker가
-  `await ctx.session.send_resource_updated(AnyUrl("expression://vocabulary"))` 로 구독자에게 통지.
-- YUI도 Hermes도 이걸 subscribe하면 매 턴 `get_ids` 폴링 없이 변경 시점에만 갱신.
+- `get_ids` tool과 **동일한 스냅샷**을 resource 인터페이스로도 노출. tool 호출 없이 어휘를 읽고 싶은 client용 pull read.
 
 ### 3.4 `update_emotion_ids` / `update_motion_ids` — 어휘 publish (caller: YUI)
 
 ```python
 @mcp.tool()
-async def update_emotion_ids(ids: list[str], ctx: Context) -> dict:
+def update_emotion_ids(ids: list[str]) -> dict:
     # state.emotion_ids = ids; state.version += 1
-    await ctx.session.send_resource_updated(AnyUrl("expression://vocabulary"))
     return { "ok": true, "version": state.version }
 ```
 
-- YUI가 부팅 시 + **VRM 모델 핫스왑 시** 자기가 렌더 가능한 집합을 선언. broker는 이걸 SOT로 저장하고 resource 구독자에게 통지.
+- YUI가 부팅 시 + **VRM 모델 핫스왑 시** 자기가 렌더 가능한 집합을 선언. broker는 이걸 SOT로 저장하고 version을 올린다. reader는 다음 `get_ids`/resource 읽기에서 새 값을 본다.
 
 ```python
 @mcp.tool()
-async def update_emotion_text(mode: str, table: dict[str, str] | None, ctx: Context) -> dict:
+def update_emotion_text(mode: str, table: dict[str, str] | None) -> dict:
     # mode="free": emotion_text 무검증 통과 (table 무시)
     # mode="enum": table(emoji->의미)의 key만 허용, version += 1
-    await ctx.session.send_resource_updated(AnyUrl("expression://vocabulary"))
     return { "ok": true, "version": state.version }
 ```
 
@@ -141,10 +137,10 @@ async def update_emotion_text(mode: str, table: dict[str, str] | None, ctx: Cont
 | `emotion_id` | **얼굴** (VRM blendshape) | 표정 | enum (10종) | broker hard 검증, 미등록 drop |
 | `motion_id` | **몸** (VRMA gesture) | 모션 | registry key (4종) | broker hard 검증, 미등록 drop |
 | `emotion_text` | **목소리** (TTS 제어) | TTS prefix | mode별: free=자유 텍스트 / enum=등록 emoji | free: 무검증 / enum: 미등록 토큰 drop+warning (firing 안 막음) |
-| 발화 텍스트 | 자막/TTS 본문 | **별도 텍스트 스트림** | `output_text.delta` | **`generate_express`에 없음** (D-SPEECH) |
+| 발화 텍스트 | 자막/TTS 본문 | **별도 텍스트 스트림** | `output_text.delta` | **`generate_express`에 없음** |
 
 - emotion_id(얼굴)와 emotion_text(목소리)는 **독립**이다 — `happy` 표정 + `[whisper in small voice]` 목소리 동시 가능.
-- `emotion_text` 예시: `"[shocked]"`, `"[whisper in small voice]"`, `"[excited] [volume up]"`. **문장은 넣지 않는다** (발화는 텍스트 스트림). YUI는 이 태그를 TTS 큐의 해당 분절 **맨 앞에 prepend**(D-TTS-PIPELINE step 4).
+- `emotion_text` 예시: `"[shocked]"`, `"[whisper in small voice]"`, `"[excited] [volume up]"`. **문장은 넣지 않는다** (발화는 텍스트 스트림). YUI는 이 태그를 TTS 큐의 해당 분절 **맨 앞에 prepend**한다.
 - 셋 다 optional. 전부 생략된 `generate_express`는 의미 없으므로 model은 보통 최소 하나를 채운다.
 
 ## 5. YUI 소비 경로 (스트림에서 뽑기)
@@ -159,18 +155,3 @@ async def update_emotion_text(mode: str, table: dict[str, str] | None, ctx: Cont
 4. 분배: `emotion_id`→`renderer.setEmotion`, `motion_id`→motion(없으면 emotion에서 파생), `emotion_text`→TTS 큐 prepend.
 
 ⚠ **`response.completed`의 최종 `output[]`엔 function_call이 빠진다 — 진행 중(`...arguments.done`)에 캡처 필수.** (contract.md §3와 동일.)
-
-## 6. 결정/검증 필요 사항
-
-**구현 전 잠가야 할 결정:**
-- [ ] **구현 언어** — Python
-- [ ] **transport** — `streamable-http`
-- [ ] **firing tool 이름** — `generate_express` contract.md §3의 `express`→이 이름으로 일괄 갱신.
-- [ ] **render 미세 파라미터** — flat 3필드 shape는 contract의 `intensity/transition_ms/loop/speed/fade_ms`를 버린다 → client 기본값만 적용. 필요하면 nested로 복원(예: `emotion: {id, intensity}`). *권장: flat 유지, client default, 후속에 필요 시 확장.*
-
-**Hermes에서 E2E 검증(#1):**
-- [ ] Hermes agent가 MCP server(streamable-http)를 tool source로 붙이는가.
-- [ ] `generate_express` function_call이 `/v1/responses` 스트림에 **arguments까지** 실려 뜨는가(`output_item.added → arguments.done`).
-- [ ] 안 부르는 턴(표현 전환 없음)에 idle + 직전 표정 유지되는가.
-- [ ] resource subscription(`expression://vocabulary` 변경 통지)을 Hermes/YUI가 수신하는가.
-- [ ] broker down 시 degrade: Hermes는 baked-in 기본 enum으로, YUI는 broker 없이도 동작(어휘 publish만 skip).
