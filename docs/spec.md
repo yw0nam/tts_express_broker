@@ -71,17 +71,20 @@ def generate_express(
     emotion_id: str | None = None,   # §2 emotion_ids 중 하나. 생략 → 직전 표정 유지(hold)
     motion_id:  str | None = None,   # §2 motion_ids 중 하나. 생략 → client가 emotion에서 파생
     emotion_text: str | None = None, # TTS 제어 태그(자유 텍스트). 생략 → prefix 없이 plain
+    caption: str | None = None,      # Irodori-TTS caption 조건화용 자연어 음성/스타일 지시. 생략 → 지시 없음
 ) -> dict:
     ...
 ```
 
-- **arguments(= 모델 생성 입력)** `{ emotion_id?, motion_id?, emotion_text? }` 가 **transport 페이로드**다. YUI가 소비하는 건 *이것*(반환값 아님).
+- **arguments(= 모델 생성 입력)** `{ emotion_id?, motion_id?, emotion_text?, caption? }` 가 **transport 페이로드**다. YUI가 소비하는 건 *이것*(반환값 아님).
 - **return value(= broker → Hermes)** = 검증 결과 ack. agent loop가 발화를 계속하도록 가벼운 JSON만:
   ```jsonc
-  { "ok": true, "applied": { "emotion_id": "happy", "motion_id": null, "emotion_text": "[whisper in small voice]" },
+  { "ok": true, "applied": { "emotion_id": "happy", "motion_id": null, "emotion_text": "[whisper in small voice]",
+      "caption": "落ち着いた低めの女性の声。丁寧で穏やかな話し方。" },
     "warnings": [] }   // 미등록 id가 오면 warnings에 싣고 해당 필드를 drop(no-op), ok는 유지
   ```
 - **handler 책임 = 검증 게이트.** `emotion_id`/`motion_id`가 현재 live 집합(§2)에 없으면 → 해당 필드 drop + warning. **발화를 막지 않는다(ok:true 유지).** `emotion_text`는 검증 안 함(자유 텍스트).
+- **`caption`은 어휘가 아니다.** Irodori-TTS(v4)의 caption 조건화용 자연어 음성/스타일 지시(일본어 권장) — `emotion_text`(emoji/태그)와 독립적인 채널이며, 이 cue가 적용되는 문장(들)에 걸린다. broker는 hygiene만 수행: strip 후 빈 문자열이면 `None`, `CAPTION_MAX_LEN`(200자) 초과 시 잘라내고 warning을 남긴다 — 어휘/enum 게이트는 없다.
 - **handler는 생성하지 않는다.** "generate"의 주체는 **모델**이다(arguments를 모델이 만든다). broker는 모델이 만든 걸 live 어휘에 대조할 뿐. → 이게 broker가 존재해야 no-op이 아닌 이유.
 
 ### 3.2 `get_ids` — 어휘 조회 (caller: Hermes agent)

@@ -18,7 +18,7 @@ See [`docs/spec.md`](docs/spec.md) for the full design.
 
 | Name | Kind | Caller | Purpose |
 |---|---|---|---|
-| `generate_express(emotion_id?, motion_id?, emotion_text?)` | tool | Hermes agent | Fire a face/body/voice switch. Arguments are the stream payload YUI consumes; the return is a validation ack. Unknown `emotion_id`/`motion_id` are dropped with a warning, `ok` stays `true`. `emotion_text` is governed by the live mode: `free` = pass-through, `enum` = unknown tokens dropped with a warning that carries the usable table. |
+| `generate_express(emotion_id?, motion_id?, emotion_text?, caption?)` | tool | Hermes agent | Fire a face/body/voice switch. Arguments are the stream payload YUI consumes; the return is a validation ack. Unknown `emotion_id`/`motion_id` are dropped with a warning, `ok` stays `true`. `emotion_text` is governed by the live mode: `free` = pass-through, `enum` = unknown tokens dropped with a warning that carries the usable table. `caption` is pass-through hygiene only (no vocabulary gate): stripped, truncated past `CAPTION_MAX_LEN` (200) with a warning. |
 | `get_ids()` | tool (read-only) | Hermes agent | Returns `{emotion_ids, motion_ids, emotion_text_mode, emotion_text_map, version}`. |
 | `update_emotion_ids(ids)` | tool | YUI | Replace renderable emotion ids, bump `version`. |
 | `update_motion_ids(ids)` | tool | YUI | Replace renderable motion ids, bump `version`. |
@@ -28,6 +28,13 @@ See [`docs/spec.md`](docs/spec.md) for the full design.
 In `enum` mode `emotion_text` accepts one or more table emoji combined (e.g. `"👂🥺"`);
 the broker keeps the known tokens and drops the rest. The default emoji table lives in
 `state.DEFAULT_EMOTION_TEXT_MAP` for YUI/tests to reuse.
+
+`caption` is a separate channel from `emotion_text`: a natural-language voice/style
+direction for Irodori-TTS's caption conditioning (Japanese recommended for the model,
+e.g. `"落ち着いた低めの女性の声。丁寧で穏やかな話し方。"`), applied to the sentence(s) the cue
+lands on. It is not vocabulary — there is no gate to publish or enum mode to switch —
+just hygiene: whitespace is stripped, empty becomes `None`, and anything past
+`CAPTION_MAX_LEN` (200 chars) is truncated with a warning.
 
 State is **in-memory**, seeded with the spec default enums on boot (`emotion_text_mode`
 starts `free`). After a broker restart, YUI re-publishes its vocabulary via `update_*`.

@@ -25,6 +25,7 @@ from core.mcp_validators import NullableStr
 from .state import STATE
 
 VOCABULARY_URI = "expression://vocabulary"
+CAPTION_MAX_LEN = 200
 
 mcp = FastMCP("expression-broker")
 
@@ -100,19 +101,21 @@ def generate_express(
     emotion_id: NullableStr = None,
     motion_id: NullableStr = None,
     emotion_text: NullableStr = None,
+    caption: NullableStr = None,
 ) -> dict:
     """Fire a per-turn expression switch (face / body / voice).
 
     Called by the agent mid-utterance to change expression. The *arguments* of this
-    call (emotion_id, motion_id, emotion_text) are the payload YUI reads from the
-    /v1/responses function_call stream — NOT this return value.
+    call (emotion_id, motion_id, emotion_text, caption) are the payload YUI reads from
+    the /v1/responses function_call stream — NOT this return value.
 
     The broker acts as a validation gate: emotion_id/motion_id are checked against the
     live vocabulary and dropped (with a warning) if unknown, but the call never fails —
     `ok` stays true so speech is never blocked. emotion_text is governed by the live
     emotion_text mode: in `free` mode it passes through unvalidated; in `enum` mode only
     tokens in the published table survive (unknown tokens are dropped with a warning that
-    carries the usable table).
+    carries the usable table). caption is passed through as hygiene only (stripped,
+    truncated past CAPTION_MAX_LEN with a warning) — no vocabulary gate.
 
     Args:
         emotion_id: VRM blendshape (face) id. Omit to hold the previous expression.
@@ -120,10 +123,14 @@ def generate_express(
         emotion_text: TTS control tag(s). In `free` mode any text, e.g.
             "[whisper in small voice]"; in `enum` mode emoji from the live table,
             optionally combined, e.g. "👂🥺".
+        caption: Voice/style direction for the TTS in natural language (Japanese
+            recommended for the model), e.g. "落ち着いた低めの女性の声。丁寧で穏やかな話し方。".
+            Applied to the sentence(s) this cue lands on, independent of emotion_text.
+            Omit when no direction is needed.
 
     Returns:
-        {"ok": true, "applied": {emotion_id, motion_id, emotion_text}, "warnings": [...]}
-        plus "emotion_text_table" when enum-mode tokens were dropped.
+        {"ok": true, "applied": {emotion_id, motion_id, emotion_text, caption},
+        "warnings": [...]} plus "emotion_text_table" when enum-mode tokens were dropped.
     """
     warnings: list[str] = []
 
@@ -148,12 +155,20 @@ def generate_express(
             )
             dropped_table = dict(STATE.emotion_text_map)
 
+    applied_caption = caption.strip() if caption is not None else None
+    if applied_caption == "":
+        applied_caption = None
+    elif applied_caption is not None and len(applied_caption) > CAPTION_MAX_LEN:
+        warnings.append(f"caption longer than {CAPTION_MAX_LEN} chars (truncated)")
+        applied_caption = applied_caption[:CAPTION_MAX_LEN]
+
     result = {
         "ok": True,
         "applied": {
             "emotion_id": applied_emotion,
             "motion_id": applied_motion,
             "emotion_text": applied_text,
+            "caption": applied_caption,
         },
         "warnings": warnings,
     }

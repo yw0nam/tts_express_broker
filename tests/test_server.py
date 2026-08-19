@@ -81,8 +81,53 @@ def test_generate_express_all_omitted():
         "emotion_id": None,
         "motion_id": None,
         "emotion_text": None,
+        "caption": None,
     }
     assert result["warnings"] == []
+
+
+# --- generate_express: caption ---------------------------------------------------
+
+def test_generate_express_caption_passes_through():
+    result = server.generate_express(caption="落ち着いた低めの女性の声。丁寧で穏やかな話し方。")
+    assert result["ok"] is True
+    assert result["applied"]["caption"] == "落ち着いた低めの女性の声。丁寧で穏やかな話し方。"
+    assert result["warnings"] == []
+
+
+def test_generate_express_caption_defaults_to_none():
+    result = server.generate_express(emotion_id="happy")
+    assert result["applied"]["caption"] is None
+    assert result["warnings"] == []
+
+
+def test_generate_express_caption_whitespace_only_becomes_none():
+    result = server.generate_express(caption="   ")
+    assert result["ok"] is True
+    assert result["applied"]["caption"] is None
+    assert result["warnings"] == []
+
+
+def test_generate_express_caption_over_max_len_is_truncated_with_warning():
+    caption = "あ" * 250
+    result = server.generate_express(caption=caption)
+    assert result["ok"] is True
+    assert result["applied"]["caption"] == "あ" * 200
+    assert len(result["applied"]["caption"]) == 200
+    assert len(result["warnings"]) == 1
+    assert "200" in result["warnings"][0]
+
+
+def test_generate_express_caption_independent_of_emotion_text_enum_mode():
+    _set_enum_mode()
+    result = server.generate_express(
+        emotion_text="👂[whisper]", caption="優しく囁くような声。"
+    )
+    assert result["ok"] is True
+    assert result["applied"]["emotion_text"] == "👂"  # enum gate applies independently
+    assert result["applied"]["caption"] == "優しく囁くような声。"  # caption untouched by enum gate
+    assert len(result["warnings"]) == 1  # only the emotion_text drop warning
+    assert "[whisper]" in result["warnings"][0]
 
 
 # --- get_ids -------------------------------------------------------------------
